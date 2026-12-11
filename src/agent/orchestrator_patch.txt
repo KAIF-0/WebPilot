@@ -1,0 +1,59 @@
+﻿import { z } from 'zod';
+import type { Settings, TabSession, TaskRuntime, ToolResult, PageSnapshot, ChatMessage } from '../shared/types';
+import { uid, isRestrictedUrl, truncate } from '../shared/utils';
+import { getSettings } from '../storage/settings-store';
+import { sessionManager } from '../background/session-manager';
+import { ensureContentScript, sendToTab, broadcastSessionUpdate } from '../background/messaging';
+import { completeWithTools } from '../ai/openai-client';
+import { AppError, errorToUser, toErrorMessage } from '../shared/errors';
+
+type PendingResolver = { resolve: (v: any) => void; reject: (e: any) => void };
+const questionWaiters = new Map<string, PendingResolver>(); // key: tabId:questionId
+const approvalWaiters = new Map<string, PendingResolver>();
+
+export function cancelTask(tabId: number) {
+  const s = sessionManager.get(tabId);
+  sessionManager.abort(tabId);
+  // reject waiters
+  for (const [k, w] of questionWaiters) if (k.startsWith(`${tabId}:`)) { w.reject(new Error('cancelled')); questionWaiters.delete(k); }
+  for (const [k, w] of approvalWaiters) if (k.startsWith(`${tabId}:`)) { w.reject(new Error('cancelled')); approvalWaiters.delete(k); }
+  if (s?.currentTask) {
+    sessionManager.updateTask(tabId, t => { t.status = 'cancelled'; t.pendingQuestion = undefined; t.pendingApproval = undefined; t.lastError = { code: 'USER_CANCELLED', message: 'Task cancelled by user.', recovery: 'You can start a new task in this tab.' }; });
+    sessionManager.pushMessage(tabId, systemMsg('Task cancelled. No further actions will run.'));
+  }
+  sessionManager.setStatus(tabId, s?.currentTask ? 'cancelled' : 'idle');
+  broadcastSessionUpdate(tabId);
+}
+export function pauseTask(tabId: number) {
+  sessionManager.updateTask(tabId, t => { if (['executing','planning','inspecting','verifying','waiting_for_user'].includes(t.status)) t.status = 'paused'; });
+  sessionManager.pushMessage(tabId, systemMsg('Pause requested. WebPilot will pause after the current step.'));
+  broadcastSessionUpdate(tabId);
+}
+export function resumeTask(tabId: number) {
+  const s = sessionManager.get(tabId);
+  const t = s?.currentTask;
+  if (!t) return;
+  if (t.status === 'paused') {
+    t.status = 'executing';
+    sessionManager.pushMessage(tabId, systemMsg('Resumed.'));
+    broadcastSessionUpdate(tabId);
+  }
+}
+export function answerQuestion(tabId: number, questionId: string, answer: string) {
+  const key = `${tabId}:${questionId}`;
+  const w = questionWaiters.get(key);
+  if (w) { w.resolve(answer); questionWaiters.delete(key); }
+  sessionManager.updateTask(tabId, t => { if (t.pendingQuestion?.id === questionId) { t.facts[t.pendingQuestion.field || `q_${questionId}`] = answer; t.pendingQuestion = undefined; t.status = 'executing'; } });
+  broadcastSessionUpdate(tabId);
+}
+export function resolveApproval(tabId: number, approvalId: string, approved: boolean) {
+  const key = `${tabId}:${approvalId}`;
+  const w = approvalWaiters.get(key);
+  if (w) { w.resolve(approved); approvalWaiters.delete(key); }
+  sessionManager.updateTask(tabId, t => { if (t.pendingApproval?.id === approvalId) { t.pendingApproval = undefined; t.status = 'executing'; } });
+  broadcastSessionUpdate(tabId);
+}
+
+function systemMsg(content: string): ChatMessage {
+  return { id: uid('m'), role: 'assistant', content, createdAt: Date.now(), meta: { kind: 'status' } };
+}
