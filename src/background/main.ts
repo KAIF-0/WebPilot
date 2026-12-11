@@ -3,6 +3,7 @@ import { testProvider } from '../ai/openai-client';
 import { uiToBg } from '../shared/types/messages';
 import { sessionManager } from './session-manager';
 import { runTask, answerQuestion, resolveApproval, cancelTask, pauseTask, resumeTask } from '../agent/orchestrator';
+import { runGeneralChat } from '../agent/general-chat';
 import { toErrorMessage } from '../shared/errors';
 
 export function initBackground() {
@@ -66,6 +67,21 @@ export function initBackground() {
           sessionManager.handlePanelClosed(msg.tabId);
           return { ok: true };
         }
+        case 'GENERAL_CHAT_SEND': {
+          const tab = await getTab(msg.tabId);
+          if (!tab?.id) return { ok: false, error: 'Tab not available.' };
+          sessionManager.getOrCreate(tab.id, tab.windowId ?? 0, tab.url ?? '', tab.title ?? '');
+          runGeneralChat(tab.id, msg.message, msg.includePage).catch((e) => console.error('general chat error', e));
+          return { ok: true, session: sessionManager.get(tab.id) };
+        }
+        case 'GENERAL_CHAT_CLEAR': {
+          sessionManager.clearGeneralChat(msg.tabId);
+          return { ok: true, session: sessionManager.get(msg.tabId) };
+        }
+        case 'GENERAL_CHAT_SET_INCLUDE_PAGE': {
+          sessionManager.setGeneralIncludePage(msg.tabId, msg.includePage);
+          return { ok: true, session: sessionManager.get(msg.tabId) };
+        }
       }
     })().then(sendResponse).catch((e) => sendResponse({ ok: false, error: toErrorMessage(e) }));
     return true;
@@ -96,6 +112,8 @@ export function initBackground() {
 async function getTab(tabId: number): Promise<chrome.tabs.Tab | undefined> {
   try { return await chrome.tabs.get(tabId); } catch { return undefined; }
 }
+
+
 
 
 

@@ -38,6 +38,8 @@ class SessionManager {
             meta: { kind: 'error' },
           }];
         }
+        session.generalChat = session.generalChat || { messages: [], includePage: true, busy: false };
+        session.generalChat.busy = false;
         this.sessions.set(session.tabId, session);
       }
       this.hydrated = true;
@@ -50,6 +52,7 @@ class SessionManager {
   getOrCreate(tabId: number, windowId: number, url: string, title: string): LiveSession {
     const existing = this.sessions.get(tabId);
     if (existing) {
+      if (!existing.generalChat) existing.generalChat = { messages: [], includePage: true, busy: false };
       if (url) existing.url = url;
       if (title) existing.title = title;
       if (windowId) existing.windowId = windowId;
@@ -65,6 +68,7 @@ class SessionManager {
       title,
       status: 'idle',
       conversation: [],
+      generalChat: { messages: [], includePage: true, busy: false },
       createdAt: Date.now(),
       lastActivityAt: Date.now(),
       portConnected: false,
@@ -126,6 +130,35 @@ class SessionManager {
     const s = this.sessions.get(tabId); if (!s) return; s.abortController = controller;
   }
 
+  pushGeneralMessage(tabId: number, msg: ChatMessage) {
+    const s = this.sessions.get(tabId); if (!s) return;
+    s.generalChat = s.generalChat || { messages: [], includePage: true, busy: false };
+    s.generalChat.messages.push(msg);
+    if (s.generalChat.messages.length > 200) s.generalChat.messages = s.generalChat.messages.slice(-200);
+    s.lastActivityAt = Date.now();
+    this.persist(tabId);
+  }
+  setGeneralBusy(tabId: number, busy: boolean) {
+    const s = this.sessions.get(tabId); if (!s) return;
+    s.generalChat = s.generalChat || { messages: [], includePage: true, busy: false };
+    s.generalChat.busy = busy;
+    s.lastActivityAt = Date.now();
+    this.persist(tabId);
+  }
+  setGeneralIncludePage(tabId: number, includePage: boolean) {
+    const s = this.sessions.get(tabId); if (!s) return;
+    s.generalChat = s.generalChat || { messages: [], includePage: true, busy: false };
+    s.generalChat.includePage = includePage;
+    s.lastActivityAt = Date.now();
+    this.persist(tabId);
+  }
+  clearGeneralChat(tabId: number) {
+    const s = this.sessions.get(tabId); if (!s) return;
+    s.generalChat = { messages: [], includePage: s.generalChat?.includePage ?? true, busy: false };
+    s.lastActivityAt = Date.now();
+    this.persist(tabId);
+  }
+
   abort(tabId: number) {
     const s = this.sessions.get(tabId);
     if (s?.abortController) { s.abortController.abort(); s.abortController = undefined; }
@@ -159,6 +192,9 @@ class SessionManager {
 }
 
 export const sessionManager = new SessionManager();
+
+
+
 
 
 

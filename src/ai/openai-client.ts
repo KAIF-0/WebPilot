@@ -114,4 +114,22 @@ export async function completeWithTools(args: {
   return { text: msg?.content || '', toolCalls, usage: (r as any).usage, raw: r };
 }
 
+export async function completeText(args: {
+  provider: ProviderSettings;
+  messages: ChatMessageIn[];
+  signal?: AbortSignal;
+  maxTokens?: number;
+}): Promise<{ text: string; usage?: any }> {
+  const client = makeClient(args.provider);
+  const r = await client.chat.completions.create({
+    model: args.provider.model,
+    messages: args.messages as any,
+    temperature: args.provider.temperature,
+    max_tokens: args.maxTokens ?? args.provider.maxOutputTokens,
+  }, { signal: args.signal });
+  const text = r.choices?.[0]?.message?.content || '';
+  return { text, usage: (r as any).usage };
+}
+
 function uidLike() { return 'call_' + Math.random().toString(36).slice(2); }
+

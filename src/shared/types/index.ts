@@ -84,9 +84,16 @@ export interface TaskRuntime {
   lastSnapshot?: PageSnapshot; summary: string; facts: Record<string, string>;
 }
 
+export interface GeneralChatState {
+  messages: ChatMessage[];
+  includePage: boolean;
+  busy: boolean;
+}
+
 export interface TabSession {
   sessionId: string; tabId: number; windowId: number; url: string; title: string;
   status: SessionStatus; conversation: ChatMessage[]; currentTask?: TaskRuntime;
+  generalChat: GeneralChatState;
   createdAt: number; lastActivityAt: number;
 }
 
@@ -94,3 +101,4 @@ export interface ProviderTestResult {
   ok: boolean; baseURL: boolean; apiKey: boolean; model: boolean; chat: boolean; toolCalling: boolean;
   structuredOutput: boolean; message: string; details?: string;
 }
+

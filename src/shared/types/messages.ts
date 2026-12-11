@@ -17,6 +17,9 @@ export const uiToBg = z.discriminatedUnion('type', [
   z.object({ type: z.literal('TEST_PROVIDER'), settings: z.any().optional() }),
   z.object({ type: z.literal('CLEAR_SESSION'), tabId: z.number().int().nonnegative() }),
   z.object({ type: z.literal('PANEL_CLOSING'), tabId: z.number().int().nonnegative() }),
+  z.object({ type: z.literal('GENERAL_CHAT_SEND'), tabId: z.number().int().nonnegative(), message: z.string().min(1).max(12000), includePage: z.boolean() }),
+  z.object({ type: z.literal('GENERAL_CHAT_CLEAR'), tabId: z.number().int().nonnegative() }),
+  z.object({ type: z.literal('GENERAL_CHAT_SET_INCLUDE_PAGE'), tabId: z.number().int().nonnegative(), includePage: z.boolean() }),
 ]);
 export type UIToBg = z.infer<typeof uiToBg>;
 
@@ -47,4 +50,5 @@ export type BgToContent = z.infer<typeof bgToContent>;
 export type BgEvent =
   | { type: 'SESSION_UPDATED'; tabId: number }
   | { type: 'TASK_EVENT'; tabId: number; event: { kind: string; message: string; at: number } };
+
 
