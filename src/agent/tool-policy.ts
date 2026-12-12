@@ -37,3 +37,19 @@ export function assertToolAllowed(mode: AgentMode, name: string): void {
     throw new Error(`Tool "${name}" is not allowed in ${mode} mode.`);
   }
 }
+import type { IntentClassification } from '../shared/types';
+
+export function isAllowedForIntent(name: string, intent: IntentClassification) {
+  if (intent.type === 'general') return false;
+  const readOnly = ['get_page_info','inspect_page','find_element','read_element','extract_links','scroll_page','scroll_to_element','wait_for_condition','request_user_input','done','get_page_info'];
+  if (intent.type === 'clarification_required' || intent.type === 'unsupported') {
+    return ['get_page_info','inspect_page','extract_links','read_element','find_element','wait_for_condition','request_user_input','done'].includes(name);
+  }
+  if (intent.type === 'page_read') {
+    return ['get_page_info','inspect_page','find_element','read_element','extract_links','scroll_page','scroll_to_element','wait_for_condition','request_user_input','done'].includes(name);
+  }
+  if (intent.type === 'research' || intent.type === 'action' || intent.type === 'hybrid') {
+    return isToolAllowed('agent', name);
+  }
+  return false;
+}
