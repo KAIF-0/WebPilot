@@ -147,5 +147,8 @@
 - Sidepanel now shows plan/activity, last observation, findings, and recent decisions (`entrypoints/sidepanel/App.tsx`).
 - Added anti-loop guards: block "copy full request into search field" for research; nudge when no findings after several actions.
 - Verified: `npm run compile` PASS, `npm run build` PASS.
-- Added `src/agent/decision-engine.ts` (pure guards: inspect-after-nav, research evidence sufficiency, pasted-instruction search guard, recovery hint) + `scripts/agent-smoke.mjs` (node smoke checks; PASS).
+- Added `src/agent/decision-engine.ts` (pure guards: inspect-after-nav, research evidence sufficiency, pasted-instruction search guard, recovery hint).
+- Extracted `src/agent/synthesis.ts` and `src/agent/safety.ts`; orchestrator wired to them.
+- Added repeated-action signature guard + checkpoint-based recovery hints; evidence-gated done now suggests backtrack/alternate source.
+- Added `scripts/agent-smoke.mjs` (node smoke checks) PASS.
 - Next: full orchestrator module split (controller/executor/safety/synthesis), checkpoint-based backtrack/alternative execution, and manual acceptance scenarios (YouTube/Google, dynamic page, multi-site, form+approval, chat isolation, multi-tab isolation, failure stop, plan visibility).

@@ -16,6 +16,8 @@ import { buildSystemPrompt, compactSnapshotForModel } from './prompt';
 import { addDecision, addActionRecord, addCheckpoint, addFinding } from './state-store';
 import { replanWithModel } from './replanner';
 import { shouldForceInspectAfterNav, isResearchEvidenceSufficient, buildRecoveryHint, isPastingFullInstructionIntoSearch } from './decision-engine';
+import { synthesizeResearchAnswer } from './synthesis';
+import { isConsequentialAction } from './safety';
 
 type PendingResolver = { resolve: (v: any) => void; reject: (e: any) => void };
 const questionWaiters = new Map<string, PendingResolver>();
@@ -147,16 +149,6 @@ async function maybeReplan(tabId: number, reason: string, signal?: AbortSignal) 
   recordDecision(tabId, 'REPLAN', reason, 'adaptive replanning', 'Follow replanned remaining steps.', { expectedOutcome: 'A different viable path' });
   push(tabId, 'assistant', 'Replanning: ' + reason, { kind: 'status' });
   return true;
-}
-function isConsequential(name: string, args: any): { yes: boolean; reason: string } {
-  if (name === 'navigate_to') return { yes: true, reason: 'Navigation can change page state or leave the current workflow.' };
-  if (name === 'click_element') {
-    const reason = String(args?.reason || '').toLowerCase();
-    if (/(submit|send|pay|purchase|buy|delete|remove|publish|post|confirm|agree|accept|sign|apply|checkout|place order)/.test(reason)) {
-      return { yes: true, reason: 'This click may trigger a consequential action.' };
-    }
-  }
-  return { yes: false, reason: '' };
 }
 async function askUser(tabId: number, question: string, field?: string, reason?: string, expectedFormat?: string, signal?: AbortSignal): Promise<string> {
   const q = { id: uid('q'), question, field, reason, expectedFormat, createdAt: Date.now() };
@@ -346,26 +338,6 @@ async function waitWhilePaused(tabId: number, signal: AbortSignal) {
   }
 }
 
-export async function synthesizeResearchAnswer(settings: any, instruction: string, findings: Finding[], pageContext: string): Promise<string> {
-  const verifiedFindings = verifyFindings(findings.map(f => ({ ...f, source: { ...f.source }, verificationNotes: [...(f.verificationNotes || [])] })));
-  const prompt = [
-    'You are WebPilot. Synthesize a direct answer to the user request using ONLY the findings and page context provided.',
-    'Do not invent facts, prices, or features. Prefer corroborated/official/primary sources when present.',
-    'If evidence is missing, conflicting, or unverified, say so clearly and do not guess.',
-    'Return a clear structured answer with: short direct answer, key points/comparison, sources (URLs), unknowns/limitations.',
-    'When findings conflict, explicitly call out the conflict.'
-  ].join(' ');
-  const res = await completeText({
-    provider: settings.provider,
-    messages: [
-      { role: 'system', content: prompt },
-      { role: 'user', content: 'User request:\n' + instruction + '\n\nFindings (with verification status):\n' + formatFindingsForPrompt(verifiedFindings) + '\n\nLatest page context:\n' + truncate(pageContext, 6000) }
-    ],
-    maxTokens: Math.max(700, settings.provider.maxOutputTokens),
-  });
-  return (res.text || '').trim();
-}
-
 export async function runTask(tabId: number, instruction: string) {
   const settings = await getSettings();
   if (!settings.setupComplete || !settings.provider.baseURL || !settings.provider.apiKey || !settings.provider.model) {
@@ -529,6 +501,7 @@ export async function runTask(tabId: number, instruction: string) {
   let lastActionFailed = false;
   let lastAssistantText = '';
   let navigatedSinceInspect = false;
+  const recentActionSigs: string[] = [];
 
   for (let turn = 0; turn < settings.agent.maxPlanningTurns; turn++) {
     if (controller.signal.aborted) return;
@@ -648,8 +621,9 @@ export async function runTask(tabId: number, instruction: string) {
           const snap = sessionManager.get(tabId)?.currentTask?.lastSnapshot;
           const ctx = snap ? compactSnapshotForModel(snap) : '';
           if (!isResearchEvidenceSufficient(findings.length, visited, t2.actionsUsed)) {
-            recordDecision(tabId, 'CONTINUE', 'Done called without enough evidence.', 'findings=0 visited=' + visited, 'Collect evidence before completing.');
-            messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success:false, error:{ code:'EVIDENCE_REQUIRED', message:'Research is not complete: no saved findings and insufficient browsing evidence.', recovery:'Navigate/search relevant sources, inspect pages, save_finding with URLs/evidence, then call done.' } }) });
+            recordDecision(tabId, 'CONTINUE', 'Done called without enough evidence.', 'findings=' + findings.length + ' visited=' + visited + ' actions=' + t2.actionsUsed, 'Collect evidence before completing.');
+            const stCp = sessionManager.get(tabId)?.currentTask?.agentState?.checkpoints?.slice(-1)[0]?.url;
+            messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success:false, error:{ code:'EVIDENCE_REQUIRED', message:'Research is not complete: no saved findings and insufficient browsing evidence.', recovery:'Navigate/search relevant sources, inspect pages, save_finding with URLs/evidence, then call done. ' + buildRecoveryHint(stCp) } }) });
             continue;
           }
           let finalText = summary;
@@ -722,7 +696,7 @@ export async function runTask(tabId: number, instruction: string) {
         }
       }
 
-      const cons = isConsequential(name, args);
+      const cons = isConsequentialAction(name, args);
       const isFinalSubmitLike = name === 'click_element' && /(submit|send|apply|purchase|buy|checkout|place order|confirm|pay|delete|publish|post)/i.test(String(args.reason || '') + ' ' + JSON.stringify(args));
       const needsApproval = settings.agent.askBeforeConsequentialActions && intent.type !== 'page_read' && (
         isFinalSubmitLike ||
@@ -744,12 +718,16 @@ export async function runTask(tabId: number, instruction: string) {
       }
 
       const fp = name + ':' + JSON.stringify(args);
-      if (fp === lastActionFingerprint && lastActionFailed) {
+      recentActionSigs.push(fp);
+      if (recentActionSigs.length > 12) recentActionSigs.splice(0, recentActionSigs.length - 12);
+      const repeatedFail = (fp === lastActionFingerprint && lastActionFailed) || (recentActionSigs.slice(-3).length === 3 && recentActionSigs.slice(-3).every(s => s === fp) && lastActionFailed);
+      if (repeatedFail) {
         sessionManager.updateTask(tabId, tk => { tk.noProgressCycles += 1; if (tk.agentState) tk.agentState.failedStrategies.push(fp); });
         recordDecision(tabId, 'TRY_ALTERNATIVE', 'Same action repeated after failure.', name + ' failed twice with same args', 'Choose a different strategy/tool/target.');
         recordRecovery(tabId, 'Repeated failed action: ' + name, 'Try alternative strategy', 'NO_PROGRESS');
         const replanned = await maybeReplan(tabId, 'Repeated failed action: ' + name, controller.signal);
-        messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success: false, error: { code: 'NO_PROGRESS', message: 'Same action repeated after failure.', recovery: replanned ? 'A new plan was created. Follow it and inspect before acting.' : 'Choose a different approach, inspect again, backtrack, or stop.' } }) });
+        const stCp = sessionManager.get(tabId)?.currentTask?.agentState?.checkpoints?.slice(-1)[0]?.url;
+        messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success: false, error: { code: 'NO_PROGRESS', message: 'Same action repeated after failure.', recovery: (replanned ? 'A new plan was created. ' : '') + buildRecoveryHint(stCp) + ' Choose a different selector/strategy, inspect again, or stop.' } }) });
         if (replanned) {
           const st = sessionManager.get(tabId)?.currentTask?.agentState;
           if (st?.currentPlan) messages.push({ role: 'user', content: 'Replanned. New plan:\n' + st.currentPlan.steps.map((s,i)=> (i+1)+'. '+s.description).join('\n') + '\nInspect page if needed and continue.' });
