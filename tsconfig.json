@@ -7,4 +7,6 @@
     "noUncheckedIndexedAccess": true,
     "types": ["chrome"]
   }
+,
+  "exclude": ["scripts"]
 }

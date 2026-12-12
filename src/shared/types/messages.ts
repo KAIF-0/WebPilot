@@ -43,6 +43,7 @@ export const bgToContent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('READ_ELEMENT'), ref: z.string() }),
   z.object({ type: z.literal('WAIT_FOR_CONDITION'), condition: z.enum(['text_present', 'selector_present', 'url_contains', 'quiet_dom']), value: z.string().optional(), timeoutMs: z.number().int().positive() }),
   z.object({ type: z.literal('NAVIGATE_TO'), url: z.string().url() }),
+  z.object({ type: z.literal('GO_BACK') }),
 ]);
 export type BgToContent = z.infer<typeof bgToContent>;
 

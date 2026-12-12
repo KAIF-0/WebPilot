@@ -273,20 +273,39 @@ export default function App() {
         <>
           <div className="main">
             <div className="messages">
-              {(!generalMessages.length) ? (
+              {session?.currentTask?.agentState && (
+                <div className="msg assistant status" style={{marginBottom:8}}>
+                  <span className="meta">Plan</span>
+                  <div style={{fontSize:12, lineHeight:1.5}}>
+                    <div><strong>Intent:</strong> {session.currentTask.agentState.intent?.type || 'unknown'} ({(session.currentTask.agentState.intent?.confidence ?? 0).toFixed(2)}) · <strong>Plan v</strong>{session.currentTask.agentState.planVersion || 1} · <strong>Actions</strong> {session.currentTask.agentState.executionBudget?.actionsUsed ?? session.currentTask.actionsUsed}/{session.currentTask.agentState.executionBudget?.maxActions ?? '?'}</div>
+                    {session.currentTask.plan?.length ? <div style={{marginTop:4, opacity:.9}}>{session.currentTask.plan.slice(0,6).map((p,i)=> (i+1) + '. ' + p.description + ' [' + p.status + ']').join(' | ')}</div> : null}
+                  </div>
+                </div>
+              )}
+              {(!session?.conversation?.length) ? (
                 <div className="empty">
-                  <h2>General Chat</h2>
-                  <p>Ask anything. Turn on "Include page" to let WebPilot read the current page for context (no clicks or form actions).</p>
+                  <h2>WebPilot</h2>
+                  <p>Tell me what to do on this page. I'll inspect it, act step by step, and ask before risky actions.</p>
+                  <div className="examples">
+                    {[
+                      'Fill this form using the details I provide. Ask me about anything missing before you start.',
+                      'Find the pricing section on this page and summarize the plans.',
+                      'Extract all visible links related to internships from this feed.',
+                    ].map((ex) => (
+                      <button key={ex} className="example" onClick={() => setInput(ex)}>{ex}</button>
+                    ))}
+                  </div>
                 </div>
               ) : (
-                generalMessages.map((m) => (
-                  <div key={m.id} className={cx('msg', m.role === 'user' ? 'user' : 'assistant', m.meta?.kind === 'error' && 'error')}>
+                session.conversation.map((m) => (
+                  <div key={m.id} className={cx('msg', m.role === 'user' ? 'user' : 'assistant', m.meta?.kind === 'status' && 'status', m.meta?.kind === 'error' && 'error')}>
                     {m.meta?.kind === 'error' && <span className="meta">Issue</span>}
+                    {m.meta?.kind === 'question' && <span className="meta">Question</span>}
+                    {m.meta?.kind === 'approval' && <span className="meta">Approval</span>}
                     <MessageContent content={m.content} />
                   </div>
                 ))
               )}
-              {generalBusy && <div className="msg assistant status">Thinking...</div>}
               <div ref={messagesEndRef} />
             </div>
           </div>
@@ -311,6 +330,19 @@ export default function App() {
         <>
           <div className="main">
             <div className="messages">
+              {session?.currentTask?.agentState && (
+                <div className="msg assistant status" style={{marginBottom:8}}>
+                  <span className="meta">Plan / Activity</span>
+                  <div style={{fontSize:12, lineHeight:1.5}}>
+                    <div><strong>Goal:</strong> {session.currentTask.instruction}</div>
+                    <div><strong>Intent:</strong> {session.currentTask.agentState.intent?.type || 'unknown'} ({(session.currentTask.agentState.intent?.confidence ?? 0).toFixed(2)}) | <strong>Plan v</strong>{session.currentTask.agentState.planVersion || 1} | <strong>Actions</strong> {session.currentTask.agentState.executionBudget?.actionsUsed ?? session.currentTask.actionsUsed}/{session.currentTask.agentState.executionBudget?.maxActions ?? '?'}</div>
+                    {session.currentTask.plan?.length ? <div style={{marginTop:4}}><strong>Steps:</strong> {session.currentTask.plan.slice(0,8).map((p,i)=> (i+1)+'. '+p.description+' ['+p.status+']').join(' | ')}</div> : null}
+                    {session.currentTask.agentState.lastObservation ? <div style={{marginTop:4}}><strong>Last observation:</strong> {session.currentTask.agentState.lastObservation}</div> : null}
+                    {session.currentTask.agentState.findings?.length ? <div style={{marginTop:4}}><strong>Findings:</strong> {session.currentTask.agentState.findings.slice(-4).map(f => '['+f.status+'] '+String((f as any).key||f.objectiveId||'finding')+': '+String(f.value).slice(0,90)).join(' || ')}</div> : null}
+                    {session.currentTask.agentState.decisions?.length ? <div style={{marginTop:4, opacity:.9}}><strong>Recent decisions:</strong> {session.currentTask.agentState.decisions.slice(-4).map(d=>d.decision+': '+d.reason).join(' -> ')}</div> : null}
+                  </div>
+                </div>
+              )}
               {(!session?.conversation?.length) ? (
                 <div className="empty">
                   <h2>WebPilot</h2>

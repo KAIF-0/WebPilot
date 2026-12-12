@@ -43,6 +43,7 @@ async function handle(msg: any): Promise<ToolResult | { ok: boolean }> {
   if (type === 'READ_ELEMENT') return readElement(String(msg.ref));
   if (type === 'WAIT_FOR_CONDITION') return waitForCondition(msg);
   if (type === 'NAVIGATE_TO') return navigateTo(String(msg.url || ''));
+  if (type === 'GO_BACK') return goBack();
   return errResult('PAGE_NOT_SUPPORTED', `Unknown command: ${type}`, 'Update the extension or retry.');
 }
 
@@ -549,3 +550,13 @@ async function navigateTo(url: string): Promise<ToolResult> {
 
 function delay(ms: number) { return new Promise(r => setTimeout(r, ms)); }
 
+
+
+function goBack(): ToolResult {
+  try {
+    window.history.back();
+    return { success: true, actionId: uid('act'), changed: true, verification: { status: 'unverified', evidence: 'Issued history.back(); page may navigate.' }, data: { navigated: true } };
+  } catch (e: any) {
+    return errResult('NAVIGATION_FAILED', String(e?.message || e), 'Try navigating to a known URL instead.');
+  }
+}

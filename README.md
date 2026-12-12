@@ -168,6 +168,16 @@ npm run build    # Production build
 npm run compile  # TypeScript typecheck
 ```
 
+### Agent checks (no browser needed)
+
+```powershell
+npx -y tsx scripts/check-intent.ts
+npx -y tsx scripts/check-routing.ts
+npx -y tsx scripts/check-policy.ts
+npx -y tsx scripts/check-findings.ts
+npx -y tsx scripts/check-general-chat.ts
+```
+
 Build output:
 
 ```text
