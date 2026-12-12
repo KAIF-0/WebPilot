@@ -19,3 +19,12 @@ export function isPastingFullInstructionIntoSearch(toolName: string, args: any, 
   if (!text || text.length < 40) return false;
   return text === instr || (instr.length >= 40 && (text.includes(instr) || instr.includes(text)));
 }
+export function decisionForTool(tool: string): 'OBSERVE' | 'NAVIGATE' | 'BACKTRACK' | 'EXTRACT' | 'SAVE_FINDING' | 'ASK_USER' | 'CONTINUE' {
+  if (tool === 'inspect_page' || tool === 'get_page_info' || tool === 'find_element') return 'OBSERVE';
+  if (tool === 'navigate_to') return 'NAVIGATE';
+  if (tool === 'go_back') return 'BACKTRACK';
+  if (tool === 'extract_links' || tool === 'read_element' || tool === 'scroll_page' || tool === 'scroll_to_element' || tool === 'wait_for_condition') return 'EXTRACT';
+  if (tool === 'save_finding') return 'SAVE_FINDING';
+  if (tool === 'request_user_input') return 'ASK_USER';
+  return 'CONTINUE';
+}

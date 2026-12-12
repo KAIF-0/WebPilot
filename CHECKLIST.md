@@ -151,4 +151,7 @@
 - Extracted `src/agent/synthesis.ts` and `src/agent/safety.ts`; orchestrator wired to them.
 - Added repeated-action signature guard + checkpoint-based recovery hints; evidence-gated done now suggests backtrack/alternate source.
 - Added `scripts/agent-smoke.mjs` (node smoke checks) PASS.
-- Next: full orchestrator module split (controller/executor/safety/synthesis), checkpoint-based backtrack/alternative execution, and manual acceptance scenarios (YouTube/Google, dynamic page, multi-site, form+approval, chat isolation, multi-tab isolation, failure stop, plan visibility).
+- Split more logic out of orchestrator: `recovery.ts` (alternative-source suggestion), `executor.ts` (state update formatter), `decision-engine.ts decisionForTool`, `safety.ts needsApproval`.
+- Orchestrator now uses checkpoint-aware recovery hints and alternative-source nudges when research is stuck/no-evidence.
+- Verified: `npm run compile` PASS, `npm run build` PASS, `node scripts/agent-smoke.mjs` PASS, `node --test tests/agent-core.test.mjs` PASS.
+- Remaining: finish true controller/executor file split (orchestrator still large), add real backtrack execution policy (use checkpoints/go_back/alternate query) as a first-class branch, stronger verification-before-complete, and manual acceptance runs (YouTube/Google, dynamic page, multi-site, form+approval, chat isolation, multi-tab isolation, failure stop, plan visibility).

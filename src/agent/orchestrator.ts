@@ -15,9 +15,11 @@ import { buildContextPack } from './context-pack';
 import { buildSystemPrompt, compactSnapshotForModel } from './prompt';
 import { addDecision, addActionRecord, addCheckpoint, addFinding } from './state-store';
 import { replanWithModel } from './replanner';
-import { shouldForceInspectAfterNav, isResearchEvidenceSufficient, buildRecoveryHint, isPastingFullInstructionIntoSearch } from './decision-engine';
+import { shouldForceInspectAfterNav, isResearchEvidenceSufficient, buildRecoveryHint, isPastingFullInstructionIntoSearch, decisionForTool } from './decision-engine';
 import { synthesizeResearchAnswer } from './synthesis';
-import { isConsequentialAction } from './safety';
+import { isConsequentialAction, needsApproval } from './safety';
+import { buildPostToolStateMessage } from './executor';
+import { suggestAlternativeSource } from './recovery';
 
 type PendingResolver = { resolve: (v: any) => void; reject: (e: any) => void };
 const questionWaiters = new Map<string, PendingResolver>();
@@ -590,16 +592,7 @@ export async function runTask(tabId: number, instruction: string) {
       let args: any = {};
       try { args = tc.arguments ? JSON.parse(tc.arguments) : {}; } catch { args = {}; }
 
-      const decisionForTool = (tool:string): AgentDecision['decision'] => {
-        if (tool === 'inspect_page' || tool === 'get_page_info' || tool === 'find_element') return 'OBSERVE';
-        if (tool === 'navigate_to') return 'NAVIGATE';
-        if (tool === 'go_back') return 'BACKTRACK';
-        if (tool === 'extract_links' || tool === 'read_element' || tool === 'scroll_page' || tool === 'scroll_to_element' || tool === 'wait_for_condition') return 'EXTRACT';
-        if (tool === 'save_finding') return 'SAVE_FINDING';
-        if (tool === 'request_user_input') return 'ASK_USER';
-        return 'CONTINUE';
-      };
-      if (name !== 'done') recordDecision(tabId, decisionForTool(name), 'Model selected next action.', name, 'Execute tool and evaluate result.', { tool: name, args, confidence: 0.7 });
+      if (name !== 'done') recordDecision(tabId, decisionForTool(name) as any, 'Model selected next action.', name, 'Execute tool and evaluate result.', { tool: name, args, confidence: 0.7 });
 
       // Guard: avoid dumping the full user request into a search field (common failure mode).
       if ((intent.type === 'research' || intent.type === 'hybrid') && isPastingFullInstructionIntoSearch(name, args, String(sessionManager.get(tabId)?.currentTask?.agentState?.originalRequest || instruction))) {
@@ -697,15 +690,10 @@ export async function runTask(tabId: number, instruction: string) {
       }
 
       const cons = isConsequentialAction(name, args);
-      const isFinalSubmitLike = name === 'click_element' && /(submit|send|apply|purchase|buy|checkout|place order|confirm|pay|delete|publish|post)/i.test(String(args.reason || '') + ' ' + JSON.stringify(args));
-      const needsApproval = settings.agent.askBeforeConsequentialActions && intent.type !== 'page_read' && (
-        isFinalSubmitLike ||
-        (name === 'navigate_to' && intent.type !== 'research') ||
-        (name !== 'navigate_to' && cons.yes)
-      );
-      if (needsApproval) {
+      const approval = needsApproval({ name, args, intent, askBeforeConsequentialActions: settings.agent.askBeforeConsequentialActions });
+      if (approval.required) {
         recordDecision(tabId, 'ASK_USER', 'Approval required before consequential action.', name + ' ' + cons.reason, 'Wait for user approval.');
-        const approved = await requestApproval(tabId, name, truncate(JSON.stringify(args), 300), args.ref || args.url, cons.reason + ' Approve to continue, or reject to stop this action.', controller.signal);
+        const approved = await requestApproval(tabId, name, truncate(JSON.stringify(args), 300), args.ref || args.url, (approval.reason || cons.reason || 'This action may have side effects.') + ' Approve to continue, or reject to stop this action.', controller.signal);
         sessionManager.updateTask(tabId, tk => { tk.pendingApproval = undefined; tk.status = 'executing'; });
         broadcastSessionUpdate(tabId);
         if (!approved) {
@@ -727,7 +715,8 @@ export async function runTask(tabId: number, instruction: string) {
         recordRecovery(tabId, 'Repeated failed action: ' + name, 'Try alternative strategy', 'NO_PROGRESS');
         const replanned = await maybeReplan(tabId, 'Repeated failed action: ' + name, controller.signal);
         const stCp = sessionManager.get(tabId)?.currentTask?.agentState?.checkpoints?.slice(-1)[0]?.url;
-        messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success: false, error: { code: 'NO_PROGRESS', message: 'Same action repeated after failure.', recovery: (replanned ? 'A new plan was created. ' : '') + buildRecoveryHint(stCp) + ' Choose a different selector/strategy, inspect again, or stop.' } }) });
+        const alt = suggestAlternativeSource(instruction, sessionManager.get(tabId)?.url || stCp || '');
+        messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success: false, error: { code: 'NO_PROGRESS', message: 'Same action repeated after failure.', recovery: (replanned ? 'A new plan was created. ' : '') + buildRecoveryHint(stCp) + ' ' + alt.reason + (alt.navigateTo ? (' Suggested navigate_to: ' + alt.navigateTo + '.') : '') + ' Choose a different selector/strategy, inspect again, or stop.' } }) });
         if (replanned) {
           const st = sessionManager.get(tabId)?.currentTask?.agentState;
           if (st?.currentPlan) messages.push({ role: 'user', content: 'Replanned. New plan:\n' + st.currentPlan.steps.map((s,i)=> (i+1)+'. '+s.description).join('\n') + '\nInspect page if needed and continue.' });
@@ -826,7 +815,7 @@ export async function runTask(tabId: number, instruction: string) {
       const stateNow = sessionManager.get(tabId)?.currentTask?.agentState;
       const snapNow = sessionManager.get(tabId)?.currentTask?.lastSnapshot;
       if (stateNow) {
-        messages.push({ role: 'user', content: 'STATE UPDATE (authoritative):\n' + buildContextPack(stateNow, snapNow) + '\n\nDecide the next best action from this state. Do not repeat failed actions.' });
+        messages.push({ role: 'user', content: buildPostToolStateMessage(buildContextPack(stateNow, snapNow)) });
       }
       if ((intent.type === 'research' || intent.type === 'hybrid')) {
         const fcount = stateNow?.findings?.length || 0;
@@ -836,7 +825,8 @@ export async function runTask(tabId: number, instruction: string) {
           messages.push({ role: 'user', content: 'You have collected multiple findings. If evidence is sufficient, synthesize and call done. If not, gather one more authoritative source or verify contradictions.' });
         } else if (fcount === 0 && acts >= 6) {
           recordDecision(tabId, 'TRY_ALTERNATIVE', 'No findings saved after several actions.', 'actions=' + acts, 'Change strategy: navigate to a better source or extract/save evidence.');
-          messages.push({ role: 'user', content: 'No findings saved yet. If relevant results are visible, extract/read them and call save_finding with sourceUrl+evidenceText. If the current path is irrelevant, backtrack or navigate to a better source.' });
+          const alt = suggestAlternativeSource(instruction, sessionManager.get(tabId)?.url || stateNow?.visitedPages?.slice(-1)[0]?.url || '');
+          messages.push({ role: 'user', content: 'No findings saved yet. ' + alt.reason + (alt.navigateTo ? (' Suggested navigate_to: ' + alt.navigateTo + '.') : '') + ' If relevant results are visible, extract/read them and call save_finding with sourceUrl+evidenceText.' });
         }
       }
 
