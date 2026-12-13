@@ -223,6 +223,7 @@ export interface AgentTaskState {
   stepVerifications?: StepVerification[];
   modelCalls?: number;
   lastErrorCode?: string;
+  pendingVerification?: { kind: 'opened_result' | 'post_navigation' | 'evidence'; reason: string; url?: string; at: number };
 }
 
 export interface TaskRuntime {

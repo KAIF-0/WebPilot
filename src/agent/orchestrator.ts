@@ -1,219 +1,40 @@
-import type { PageSnapshot, ChatMessage, IntentClassification, AgentTaskState, ExecutionPlan, Finding, AgentDecision } from '../shared/types';
+import type { PageSnapshot, IntentClassification, Finding } from '../shared/types';
 import { uid, isRestrictedUrl, truncate } from '../shared/utils';
 import { getSettings } from '../storage/settings-store';
 import { sessionManager } from '../background/session-manager';
-import { ensureContentScript, sendToTab, broadcastSessionUpdate } from '../background/messaging';
-import { completeWithTools, completeText } from '../ai/openai-client';
+import { ensureContentScript, broadcastSessionUpdate } from '../background/messaging';
+import { completeWithTools } from '../ai/openai-client';
 import { toErrorMessage } from '../shared/errors';
 import { classifyIntent } from './intent';
-import { buildPlan, buildPlanWithModel, validatePlanCapabilities } from './planner';
-import { verifyFindings, formatFindingsForPrompt } from './finding-utils';
-import { getRelevantSkills } from './skills/registry';
-import { assertToolAllowed, isAllowedForIntent } from './tool-policy';
-import { capabilitiesForPlanner, getToolDefinitionsForIntent } from './capabilities';
+import { buildPlanWithModel, validatePlanCapabilities } from './planner';
+import { isAllowedForIntent } from './tool-policy';
+import { getToolDefinitionsForIntent } from './capabilities';
 import { buildContextPack } from './context-pack';
-import { buildSystemPrompt, compactSnapshotForModel } from './prompt';
-import { addDecision, addActionRecord, addCheckpoint, addFinding } from './state-store';
-import { replanWithModel } from './replanner';
-import { shouldForceInspectAfterNav, isResearchEvidenceSufficient, buildRecoveryHint, isPastingFullInstructionIntoSearch, decisionForTool } from './decision-engine';
+import { compactSnapshotForModel } from './prompt';
+import { addActionRecord } from './state-store';
+import { shouldForceInspectAfterNav, buildRecoveryHint, isPastingFullInstructionIntoSearch, decisionForTool } from './decision-engine';
 import { execTool } from './tool-runner';
-import { synthesizeResearchAnswer } from './synthesis';
 import { isConsequentialAction, needsApproval } from './safety';
 import { buildPostToolStateMessage } from './executor';
 import { suggestAlternativeSource } from './recovery';
+import { maybeAutoAdvanceResearch } from './research-monitor';
+import { buildInitialMessages, type TurnMessage } from './turn-context';
+import { routeNonBrowserIntent } from './task-router';
+import { looksRelevantToRequest } from './evaluator';
+import { checkResearchEvidence, composeFinalAnswer, finalizePartialResearch, finalizePlainDone } from './completion';
+import { recordDecision, recordRecovery, markStepRunningForTool, applyResultToPlan } from './task-records';
+import { mapStatusCode, friendlyProviderError, providerRecovery } from './provider-errors';
+import { makeTask, makeAgentState } from './task-state-factory';
 
-type PendingResolver = { resolve: (v: any) => void; reject: (e: any) => void };
-const questionWaiters = new Map<string, PendingResolver>();
-const approvalWaiters = new Map<string, PendingResolver>();
-
-export function cancelTask(tabId: number) {
-  const s = sessionManager.get(tabId);
-  sessionManager.abort(tabId);
-  for (const [k, w] of questionWaiters) if (k.startsWith(tabId + ':')) { w.resolve('__cancelled__'); questionWaiters.delete(k); }
-  for (const [k, w] of approvalWaiters) if (k.startsWith(tabId + ':')) { w.resolve(false); approvalWaiters.delete(k); }
-  if (s?.currentTask) {
-    sessionManager.updateTask(tabId, t => {
-      t.status = 'cancelled'; t.pendingQuestion = undefined; t.pendingApproval = undefined;
-      t.lastError = { code: 'USER_CANCELLED', message: 'Task cancelled by user.', recovery: 'You can start a new task in this tab.' };
-      if (t.agentState) t.agentState.lastObservation = 'Cancelled by user';
-    });
-    push(tabId, 'assistant', 'Task cancelled. No further actions will run.', { kind: 'status' });
-  } else {
-    sessionManager.setStatus(tabId, 'idle');
-  }
-  broadcastSessionUpdate(tabId);
-}
-export function pauseTask(tabId: number) {
-  sessionManager.updateTask(tabId, t => { if (['executing','planning','inspecting','verifying','waiting_for_user','paused'].includes(t.status)) t.status = 'paused'; });
-  push(tabId, 'assistant', 'Pause requested. WebPilot will pause after the current step.', { kind: 'status' });
-  broadcastSessionUpdate(tabId);
-}
-export function resumeTask(tabId: number) {
-  const t = sessionManager.get(tabId)?.currentTask;
-  if (t?.status === 'paused') { sessionManager.updateTask(tabId, tk => { tk.status = 'executing'; }); push(tabId,'assistant','Resumed.',{kind:'status'}); broadcastSessionUpdate(tabId); }
-}
-export function answerQuestion(tabId: number, questionId: string, answer: string) {
-  const key = tabId + ':' + questionId;
-  const w = questionWaiters.get(key);
-  if (w) { w.resolve(answer); questionWaiters.delete(key); }
-  sessionManager.updateTask(tabId, t => { if (t.pendingQuestion?.id === questionId) { t.facts[t.pendingQuestion.field || ('q_' + questionId)] = answer; t.pendingQuestion = undefined; t.status = 'executing'; } });
-  broadcastSessionUpdate(tabId);
-}
-export function resolveApproval(tabId: number, approvalId: string, approved: boolean) {
-  const key = tabId + ':' + approvalId;
-  const w = approvalWaiters.get(key);
-  if (w) { w.resolve(approved); approvalWaiters.delete(key); }
-  sessionManager.updateTask(tabId, t => { if (t.pendingApproval?.id === approvalId) { t.pendingApproval = undefined; t.status = 'executing'; } });
-  broadcastSessionUpdate(tabId);
-}
-
-function push(tabId: number, role: 'user'|'assistant', content: string, meta?: ChatMessage['meta']) {
-  sessionManager.pushMessage(tabId, { id: uid('m'), role, content, createdAt: Date.now(), meta });
-  broadcastSessionUpdate(tabId);
-}
+export { cancelTask, pauseTask, resumeTask, answerQuestion, resolveApproval } from './task-control';
+import { askUser, requestApproval, waitWhilePaused, failTask } from './task-control';
+import { maybeReplan } from './replan-controller';
+import { push } from './chat';
 
 // Tool definitions are derived from capability registry (single source).
 
 function toolDefsForIntent(intent: IntentClassification) {
   return getToolDefinitionsForIntent(intent.type).filter(t => isAllowedForIntent(t.name, intent));
-}
-
-function makeTask(instruction: string) {
-  return { taskId: uid('task'), instruction, status: 'planning' as const, plan: [], actionsUsed: 0, planningTurns: 0, retriesUsed: 0, noProgressCycles: 0, scrollActions: 0, startedAt: Date.now(), lastProgressAt: Date.now(), summary: '', facts: {} };
-}
-function makeAgentState(taskId: string, sessionId: string, tabId: number, request: string, intent: IntentClassification, plan: ExecutionPlan, settings: any): AgentTaskState {
-  return { taskId, sessionId, tabId, originalRequest: request, intent, objectives: intent?.objectives || [request], successCriteria: plan?.successCriteria || [], currentPlan: plan, planVersion: 1, completedStepIds: [], failedStepIds: [], failedStrategies: [], visitedPages: [], navigationHistory: [], findings: [], pendingUserQuestions: [], pendingApprovalIds: [], executionBudget: { maxActions: settings.agent.maxActionsPerTask, maxPlanningTurns: settings.agent.maxPlanningTurns, maxDurationMs: settings.agent.maxTaskDurationMs, actionsUsed: 0, planningTurnsUsed: 0 }, recoveryHistory: [], checkpoints: [], decisions: [] };
-}
-function recordDecision(tabId: number, decision: AgentDecision['decision'], reason: string, observation: string, nextAction: string, extra?: Partial<AgentDecision>) {
-  sessionManager.updateTask(tabId, t => {
-    if (!t.agentState) return;
-    addDecision(t.agentState, { decision, reason, observation: truncate(observation, 500), nextAction, ...extra });
-  });
-}
-function recordRecovery(tabId: number, issue: string, recovery: string, code?: string) {
-  sessionManager.updateTask(tabId, t => {
-    if (!t.agentState) return;
-    t.agentState.recoveryHistory.push({ at: Date.now(), issue: truncate(issue, 300), recovery: truncate(recovery, 300), code });
-    if (t.agentState.recoveryHistory.length > 40) t.agentState.recoveryHistory = t.agentState.recoveryHistory.slice(-40);
-  });
-}
-function markStepRunningForTool(tabId: number, toolName: string) {
-  sessionManager.updateTask(tabId, tk => {
-    const p = tk.agentState?.currentPlan; if (!p) return;
-    const find = (pred: (s:string)=>boolean) => p.steps.find(s => s.status === 'pending' && pred(s.description.toLowerCase()));
-    let step = null as any;
-    if (toolName === 'inspect_page') step = find(d => d.includes('inspect') || d.includes('read the current page') || d.includes('extract relevant'));
-    else if (toolName === 'navigate_to') step = find(d => d.includes('navigate') || d.includes('open') || d.includes('relevant pages'));
-    else if (toolName === 'go_back') step = find(d => d.includes('backtrack') || d.includes('navigate'));
-    else if (toolName === 'save_finding') step = find(d => d.includes('save') || d.includes('finding') || d.includes('collect evidence'));
-    else if (['click_element','fill_field','type_text','select_option','set_checkbox','press_key','scroll_page','scroll_to_element','wait_for_condition'].includes(toolName)) step = find(d => d.includes('act') || d.includes('interact') || d.includes('execute') || d.includes('complete the requested action'));
-    if (step) step.status = 'running';
-    tk.plan = p.steps.map(s => ({ id: s.id, description: s.description, status: s.status === 'completed' ? 'done' : s.status === 'running' ? 'active' : s.status === 'failed' ? 'failed' : 'pending' }));
-  });
-}
-async function maybeReplan(tabId: number, reason: string, signal?: AbortSignal) {
-  const s = sessionManager.get(tabId);
-  const t = s?.currentTask; const st = t?.agentState;
-  if (!t || !st || !st.currentPlan || !st.intent) return false;
-  if ((st.planVersion || 1) >= 5) return false;
-  const recentFails = st.recoveryHistory.slice(-4);
-  const lastIssue = recentFails[recentFails.length - 1]?.issue; const sameIssue = recentFails.length >= 2 && !!lastIssue && recentFails.slice(-2).every(r => r.issue === lastIssue);
-  const should = t.noProgressCycles >= 2 || sameIssue;
-  if (!should) return false;
-  const oldPlan = st.currentPlan;
-  const completed = oldPlan.steps.filter(x => x.status === 'completed');
-  const remaining = oldPlan.steps.filter(x => x.status !== 'completed');
-  if (remaining.length === 0) return false;
-  let nextPlan: ExecutionPlan | null = null;
-  try {
-    const settings = await getSettings();
-    nextPlan = await replanWithModel({ provider: settings.provider, state: st, reason, signal });
-  } catch {}
-  if (!nextPlan) nextPlan = buildPlan(st.intent, t.taskId);
-  const newVersion = (st.planVersion || 1) + 1;
-  // Preserve completed steps; append/replace remaining with replanned steps.
-  const keepIds = new Set(completed.map(c => c.id));
-  const nextSteps = (nextPlan.steps || []).filter(s => !keepIds.has(s.id)).map((s2, i) => ({ ...s2, id: uid('step'), status: (i===0 ? 'running' : 'pending') as any }));
-  const merged = { ...nextPlan, taskId: t.taskId, intent: st.intent, goal: oldPlan.goal || st.originalRequest, successCriteria: oldPlan.successCriteria?.length ? oldPlan.successCriteria : nextPlan.successCriteria, steps: [...completed, ...nextSteps].slice(0, 14) };
-  sessionManager.updateTask(tabId, tk => {
-    if (!tk.agentState) return;
-    tk.agentState.currentPlan = merged as any;
-    tk.agentState.planVersion = newVersion;
-    tk.plan = merged.steps.map(s => ({ id: s.id, description: s.description, status: s.status === 'completed' ? 'done' : s.status === 'running' ? 'active' : s.status === 'failed' ? 'failed' : 'pending' }));
-    tk.noProgressCycles = 0;
-  });
-  recordDecision(tabId, 'REPLAN', reason, 'adaptive replanning', 'Follow replanned remaining steps.', { expectedOutcome: 'A different viable path' });
-  push(tabId, 'assistant', 'Replanning: ' + reason, { kind: 'status' });
-  return true;
-}
-async function askUser(tabId: number, question: string, field?: string, reason?: string, expectedFormat?: string, signal?: AbortSignal): Promise<string> {
-  const q = { id: uid('q'), question, field, reason, expectedFormat, createdAt: Date.now() };
-  sessionManager.updateTask(tabId, t => { t.status = 'waiting_for_user'; t.pendingQuestion = q; if (t.agentState) t.agentState.pendingUserQuestions.push(q.id); });
-  push(tabId, 'assistant', question + (expectedFormat ? ('\n\nExpected: ' + expectedFormat) : ''), { kind: 'question' });
-  broadcastSessionUpdate(tabId);
-  const answer = await new Promise<string>((resolve) => {
-    questionWaiters.set(tabId + ':' + q.id, { resolve, reject: () => resolve('__cancelled__') });
-    signal?.addEventListener('abort', () => resolve('__cancelled__'), { once: true });
-  });
-  return answer;
-}
-async function requestApproval(tabId: number, actionName: string, argsSummary: string, target: string | undefined, reason: string, signal?: AbortSignal): Promise<boolean> {
-  const a = { id: uid('appr'), actionName, argsSummary, target, reason, createdAt: Date.now() };
-  sessionManager.updateTask(tabId, t => { t.status = 'waiting_for_user'; t.pendingApproval = a; if (t.agentState) t.agentState.pendingApprovalIds.push(a.id); });
-  push(tabId, 'assistant', 'Approval needed: ' + actionName + (target ? (' (' + target + ')') : '') + '\n' + reason, { kind: 'approval' });
-  broadcastSessionUpdate(tabId);
-  return await new Promise<boolean>((resolve) => {
-    approvalWaiters.set(tabId + ':' + a.id, { resolve, reject: () => resolve(false) });
-    signal?.addEventListener('abort', () => resolve(false), { once: true });
-  });
-}
-
-function missingArg(name: string, arg: string) {
-  return { success: false, error: { code: 'INVALID_ACTION_ARGS', message: 'Missing required argument "' + arg + '" for ' + name + '.', recovery: 'Call the tool with required args. For element tools, use a real ref from the latest inspect_page/find_element result.' } };
-}
-function mapStatusCode(e: any): string {
-  const status = e?.status || e?.response?.status;
-  if (status === 401 || status === 403) return 'MODEL_AUTH_ERROR';
-  if (status === 404) return 'MODEL_UNSUPPORTED_FEATURE';
-  if (status === 429) return 'MODEL_RATE_LIMIT';
-  if (status >= 500) return 'MODEL_UNAVAILABLE';
-  if (/context|token/i.test(String(e?.message)) && /limit|exceed|length/i.test(String(e?.message))) return 'MODEL_CONTEXT_LIMIT';
-  return 'MODEL_UNAVAILABLE';
-}
-function friendlyProviderError(e: any): string {
-  const status = e?.status || e?.response?.status;
-  const msg = toErrorMessage(e).replace(/sk-[a-zA-Z0-9]+/g, 'sk-.');
-  if (status === 401 || status === 403) return 'Model provider authentication failed (' + status + ').';
-  if (status === 404) return 'Model or endpoint not found (404). Check Base URL and exact model name.';
-  if (status === 429) return 'Model provider rate limit/quota error (429).';
-  if (status >= 500) return 'Model provider server error (' + status + ').';
-  if (/CORS|Failed to fetch|NetworkError/i.test(msg)) return 'Network/CORS error while calling the model provider.';
-  return 'Model request failed: ' + truncate(msg, 240);
-}
-function providerRecovery(e: any): string {
-  const status = e?.status || e?.response?.status;
-  if (status === 401 || status === 403) return 'Open Settings, verify API key/Base URL, then Test connection.';
-  if (status === 404) return 'Open Settings and verify the exact model name and Base URL.';
-  if (status === 429) return 'Wait and retry, or use another model/provider key.';
-  if (/CORS|Failed to fetch|NetworkError/i.test(String(e?.message))) return 'Check provider CORS/browser access and Base URL. If needed, use a compatible local gateway endpoint.';
-  return 'Check Settings, run Test connection, then retry.';
-}
-function failTask(tabId: number, code: string, message: string, recovery: string, details?: string) {
-  sessionManager.updateTask(tabId, t => {
-    t.status = code === 'USER_CANCELLED' ? 'cancelled' : ((code === 'PAGE_NOT_SUPPORTED' || code === 'MODEL_UNSUPPORTED_FEATURE') ? 'unsupported' : 'failed');
-    t.lastError = { code, message, recovery, actionTaken: details ? truncate(details, 200) : undefined };
-    if (t.agentState) t.agentState.lastObservation = message;
-  });
-  push(tabId, 'assistant', message + '\n\nNext step: ' + recovery, { kind: 'error' });
-  sessionManager.setAbort(tabId, undefined);
-  broadcastSessionUpdate(tabId);
-}
-async function waitWhilePaused(tabId: number, signal: AbortSignal) {
-  while (!signal.aborted) {
-    const t = sessionManager.get(tabId)?.currentTask;
-    if (!t || t.status !== 'paused') return;
-    await new Promise(r => setTimeout(r, 250));
-  }
 }
 
 export async function runTask(tabId: number, instruction: string) {
@@ -272,46 +93,11 @@ export async function runTask(tabId: number, instruction: string) {
   broadcastSessionUpdate(tabId);
 
   // 3) Route by intent
-  if (intent.type === 'general') {
-    try {
-      const res = await completeText({
-        provider: settings.provider,
-        messages: [
-          { role: 'system', content: 'You are WebPilot. Answer the user clearly and factually. No browser actions are available/needed.' },
-          ...session.conversation.filter(m => (m.role === 'user' || m.role === 'assistant') && m.content !== instruction).slice(-8).map(m => ({ role: m.role as 'user'|'assistant', content: truncate(m.content, 1500) })),
-          { role: 'user', content: instruction },
-        ],
-        maxTokens: Math.max(512, settings.provider.maxOutputTokens),
-        signal: controller.signal,
-      });
-      const text = (res.text || '').trim() || 'No response.';
-      sessionManager.updateTask(tabId, t => { t.status = 'completed'; t.summary = text; if (t.agentState) t.agentState.lastObservation = 'Answered directly (no browser).'; });
-      push(tabId, 'assistant', text);
-      sessionManager.setAbort(tabId, undefined);
-      broadcastSessionUpdate(tabId);
-      return;
-    } catch (e: any) {
-      if (controller.signal.aborted) return;
-      failTask(tabId, mapStatusCode(e), friendlyProviderError(e), providerRecovery(e), toErrorMessage(e));
-      return;
-    }
-  }
-
-  if (intent.type === 'clarification_required') {
-    const q = intent.explanation || 'I need a bit more detail to proceed safely.';
-    const answer = await askUser(tabId, q + '\n\nWhat exactly do you want me to do?', 'clarification', 'Intent is ambiguous.', 'A specific instruction', controller.signal);
-    if (answer === '__cancelled__' || controller.signal.aborted) return;
-    // Re-run with clarified instruction.
+  const route = await routeNonBrowserIntent({ tabId, instruction, intent, settings, controller, conversation: session.conversation });
+  if (route.kind === 'handled') return;
+  if (route.kind === 'reclarify') {
     sessionManager.setAbort(tabId, undefined);
-    await runTask(tabId, instruction + '\n\nUser clarification: ' + answer);
-    return;
-  }
-
-  if (intent.type === 'unsupported') {
-    sessionManager.updateTask(tabId, t => { t.status = 'unsupported'; t.summary = intent.explanation; });
-    push(tabId, 'assistant', 'I can\'t do that safely or with available capabilities.\n\n' + intent.explanation, { kind: 'error' });
-    sessionManager.setAbort(tabId, undefined);
-    broadcastSessionUpdate(tabId);
+    await runTask(tabId, route.newInstruction);
     return;
   }
 
@@ -327,36 +113,8 @@ export async function runTask(tabId: number, instruction: string) {
   }
 
   const toolDefs = toolDefsForIntent(intent);
-  type Msg = { role: 'system'|'user'|'assistant'|'tool'; content: string; tool_call_id?: string; tool_calls?: any[]; name?: string };
-  const messages: Msg[] = [
-    { role: 'system', content: buildSystemPrompt(intent, plan) },
-  ];
-  const recent = recentConversation.filter(m => (m.role === 'user' || m.role === 'assistant') && m.content !== instruction).slice(-10);
-  const prior = recent.slice(0, -2).map(m => ({ role: m.role as 'user'|'assistant', content: truncate(m.content, 900) }));
-  for (const m of prior) messages.push(m);
-
-  const lastUser = [...recent].reverse().find(m => m.role === 'user')?.content || '';
-  const lastAssistant = [...recent].reverse().find(m => m.role === 'assistant')?.content || '';
-  const prevTask = previousTask && previousTask.instruction !== instruction ? previousTask : undefined;
-  const contextBlock = [
-    prevTask ? ('Previous task instruction: ' + truncate(prevTask.instruction, 500)) : '',
-    prevTask?.summary ? ('Previous task result/summary: ' + truncate(prevTask.summary, 1400)) : '',
-    prevTask?.agentState?.lastObservation ? ('Previous task last observation: ' + truncate(prevTask.agentState.lastObservation, 500)) : '',
-    prevTask?.lastSnapshot?.url ? ('Previous page URL: ' + prevTask.lastSnapshot.url) : '',
-    prevTask?.lastSnapshot?.title ? ('Previous page title: ' + prevTask.lastSnapshot.title) : '',
-    prevTask?.agentState?.findings?.length ? ('Previous findings: ' + truncate(formatFindingsForPrompt(prevTask.agentState.findings), 1200)) : '',
-    lastUser ? ('Most recent prior user message: ' + truncate(lastUser, 500)) : '',
-    lastAssistant ? ('Most recent prior assistant message: ' + truncate(lastAssistant, 1400)) : '',
-  ].filter(Boolean).join('\n');
-
-  messages.push({
-    role: 'user',
-    content:
-      (contextBlock ? ('Recent session context (use this to resolve references like "it/that/open this"):\n' + contextBlock + '\n\n') : '') +
-      'Current user request:\n' + instruction +
-      '\n\nIntent (validated): ' + JSON.stringify({ type: intent.type, objectives: intent.objectives, requiresBrowser: intent.requiresBrowser, requiresExternalResearch: intent.requiresExternalResearch, requiresPageInteraction: intent.requiresPageInteraction }) +
-      '\n\nExecution plan:\n' + plan.steps.map((s, i) => (i+1) + '. ' + s.description + ' [tools: ' + (s.requiredTools.join(',') || 'none') + ']').join('\n')
-  });
+  type Msg = TurnMessage;
+  const messages: Msg[] = buildInitialMessages({ intent, plan, instruction, recentConversation, previousTask });
 
   // Initial page context (read-only snapshot) for browser intents.
   sessionManager.updateTask(tabId, t => { t.status = 'inspecting'; });
@@ -486,28 +244,18 @@ export async function runTask(tabId: number, instruction: string) {
         if ((intent.type === 'research' || intent.type === 'hybrid') && status === 'completed') {
           const findings = state?.findings || [];
           const visited = state?.visitedPages?.length || 0;
-          const hasSynthesis = summary.length > 120 && /source|http|unknown|limitation|compare|recommend|sources/i.test(summary);
           const snap = sessionManager.get(tabId)?.currentTask?.lastSnapshot;
           const ctx = snap ? compactSnapshotForModel(snap) : '';
-          if (!isResearchEvidenceSufficient(findings.length, visited, t2.actionsUsed)) {
-            recordDecision(tabId, 'CONTINUE', 'Done called without enough evidence.', 'findings=' + findings.length + ' visited=' + visited + ' actions=' + t2.actionsUsed, 'Collect evidence before completing.');
-            const stCp = sessionManager.get(tabId)?.currentTask?.agentState?.checkpoints?.slice(-1)[0]?.url;
-            messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success:false, error:{ code:'EVIDENCE_REQUIRED', message:'Research is not complete: no saved findings and insufficient browsing evidence.', recovery:'Navigate/search relevant sources, inspect pages, save_finding with URLs/evidence, then call done. ' + buildRecoveryHint(stCp) } }) });
+          const pendingV = state?.pendingVerification;
+          const hasRecentFinding = findings.some(f => !pendingV?.at || (f.source?.observedAt || 0) >= pendingV.at - 1000);
+          const stCp = sessionManager.get(tabId)?.currentTask?.agentState?.checkpoints?.slice(-1)[0]?.url;
+          const gate = checkResearchEvidence({ findingsCount: findings.length, visitedPages: visited, actionsUsed: t2.actionsUsed, summary, pendingVerification: !!pendingV, hasRecentFinding, pendingReason: pendingV?.reason, checkpointUrl: stCp });
+          if (!gate.ok) {
+            recordDecision(tabId, gate.decision, gate.decisionReason, gate.reason, gate.blockedBy === 'pending' ? 'Inspect/read page and save_finding before done.' : 'Collect evidence before completing.');
+            messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success:false, error:{ code: gate.code, message: gate.message, recovery: gate.recovery } }) });
             continue;
           }
-          let finalText = summary;
-          if ((!hasSynthesis && findings.length > 0) || (findings.length === 0)) {
-            try { finalText = await synthesizeResearchAnswer(settings, instruction, findings, ctx); } catch { /* keep summary */ }
-          }
-          if (findings.length > 0 && !/Sources?:/i.test(finalText)) {
-            finalText += '\n\nSources:\n' + findings.slice(0, 8).map(f => '- ' + (f.source.pageTitle||'Source') + ' (' + f.source.url + ')').join('\n');
-          }
-          if (findings.length > 0 && !/Unknowns|Limitations/i.test(finalText)) {
-            finalText += '\n\nUnknowns/limitations: Verify live details on the source pages; evidence is limited to visited pages.';
-          }
-          if (findings.length === 0 && !/Unknowns|Limitations|could not|unable|blocked/i.test(finalText)) {
-            finalText += '\n\nUnknowns/limitations: No structured findings were saved; verify this answer from the visited pages.';
-          }
+          const finalText = await composeFinalAnswer(settings, instruction, findings, ctx, summary);
           recordDecision(tabId, 'COMPLETE', 'Task completed.', 'research/hybrid synthesis ready', 'Return answer to user.');
           sessionManager.updateTask(tabId, t => { t.status = 'completed'; t.summary = finalText; if (t.agentState) { t.agentState.lastObservation = 'Completed with synthesis.'; t.agentState.currentPlan?.steps.forEach(s => { if (s.status !== 'failed') s.status = 'completed'; }); t.plan = (t.agentState.currentPlan?.steps || []).map(s => ({ id: s.id, description: s.description, status: s.status === 'completed' ? 'done' : s.status === 'failed' ? 'failed' : 'pending' })); } });
           push(tabId, 'assistant', finalText);
@@ -515,11 +263,7 @@ export async function runTask(tabId: number, instruction: string) {
           broadcastSessionUpdate(tabId);
           return;
         }
-        recordDecision(tabId, status === 'needs_user' ? 'ASK_USER' : (status === 'completed' ? 'COMPLETE' : 'REJECT'), 'Model finished with status ' + status, summary, 'Return status to user.');
-        sessionManager.updateTask(tabId, t => { t.status = status === 'needs_user' ? 'waiting_for_user' : status === 'failed' ? 'failed' : status === 'unsupported' ? 'unsupported' : 'completed'; t.summary = summary; if (t.agentState) { t.agentState.lastObservation = summary; if (status==='completed') t.agentState.currentPlan?.steps.forEach(s => { if (s.status !== 'failed') s.status = 'completed'; }); t.plan = (t.agentState.currentPlan?.steps || []).map(s => ({ id: s.id, description: s.description, status: s.status === 'completed' ? 'done' : s.status === 'running' ? 'active' : s.status === 'failed' ? 'failed' : 'pending' })); } });
-        push(tabId, 'assistant', summary);
-        sessionManager.setAbort(tabId, undefined);
-        broadcastSessionUpdate(tabId);
+        finalizePlainDone(tabId, summary, status);
         return;
       }
 
@@ -558,10 +302,12 @@ export async function runTask(tabId: number, instruction: string) {
         const fcount = stNow?.findings?.length || 0;
         const visited = stNow?.visitedPages?.length || 0;
         const reason = String(args?.reason || '').toLowerCase();
-        const looksLikeResultOpen = /(result|video|open|first|top|candidate|listing)/.test(reason);
-        if (fcount === 0 && visited <= 2 && looksLikeResultOpen) {
-          // allow, but force follow-up evidence capture
-          recordDecision(tabId, 'VERIFY', 'Opening candidate result; evidence must be captured next.', String(args?.reason || 'click result'), 'After opening, inspect/read and save_finding.', { tool:name, args });
+        const looksLikeResultOpen = /(result|video|open|first|top|candidate|listing|playlist|channel)/.test(reason);
+        if (looksLikeResultOpen) {
+          sessionManager.updateTask(tabId, t => { if (t.agentState) t.agentState.pendingVerification = { kind: 'opened_result', reason: String(args?.reason || 'Opened candidate result'), url: t.lastSnapshot?.url, at: Date.now() }; });
+          recordDecision(tabId, 'VERIFY', 'Opening candidate result; evidence must be captured next.', String(args?.reason || 'click result'), 'After opening, inspect/read and save_finding before concluding.', { tool:name, args });
+        } else if (fcount === 0 && visited <= 2) {
+          recordDecision(tabId, 'CONTINUE', 'Clicking during early research.', String(args?.reason || 'click'), 'After click inspect and capture evidence if relevant.');
         }
       }
 
@@ -592,6 +338,21 @@ export async function runTask(tabId: number, instruction: string) {
         const replanned = await maybeReplan(tabId, 'Repeated failed action: ' + name, controller.signal);
         const stCp = sessionManager.get(tabId)?.currentTask?.agentState?.checkpoints?.slice(-1)[0]?.url;
         const alt = suggestAlternativeSource(instruction, sessionManager.get(tabId)?.url || stCp || '');
+        const currentUrl = String(sessionManager.get(tabId)?.url || stCp || '');
+        const altHost = (() => { try { return alt.navigateTo ? new URL(alt.navigateTo).hostname.replace(/^www\./,'') : ''; } catch { return ''; } })();
+        const onAltHost = altHost && currentUrl.includes(altHost);
+        const alreadyAutoNav = (sessionManager.get(tabId)?.currentTask?.agentState?.recoveryHistory || []).some(r => (r.issue||'').includes('auto-alt-source') && (r.recovery||'').includes(alt.navigateTo||'___'));
+        if (alt.navigateTo && !onAltHost && !alreadyAutoNav) {
+          recordDecision(tabId, 'BACKTRACK', 'Auto recovery after repeated failure.', alt.navigateTo, 'Navigate to alternative source and inspect.');
+          recordRecovery(tabId, 'auto-alt-source: repeated failure', alt.navigateTo, 'NO_PROGRESS');
+          const navRes: any = await execTool(tabId, 'navigate_to', { url: alt.navigateTo }, intent);
+          sessionManager.updateTask(tabId, t => { t.lastSnapshot = undefined; if (t.agentState) t.agentState.lastObservation = (t.agentState.lastObservation || '') + ' [stale snapshot]'; });
+          navigatedSinceInspect = true;
+          if (navRes?.success) sessionManager.updateTask(tabId, tk => { tk.noProgressCycles = 0; });
+          messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success:false, error:{ code:'NO_PROGRESS', message:'Same action repeated after failure. Auto-switched to alternative source.', recovery: buildRecoveryHint(stCp) + ' Navigated to ' + alt.navigateTo + '. Inspect page now.' }, autoRecovery: { navigatedTo: alt.navigateTo, navResult: navRes } }) });
+          messages.push({ role: 'user', content: 'SYSTEM AUTO-RECOVERY: switched to ' + alt.navigateTo + ' after repeated failure. You MUST inspect_page now before acting.' });
+          continue;
+        }
         messages.push({ role: 'tool', tool_call_id: tc.id, name, content: JSON.stringify({ success: false, error: { code: 'NO_PROGRESS', message: 'Same action repeated after failure.', recovery: (replanned ? 'A new plan was created. ' : '') + buildRecoveryHint(stCp) + ' ' + alt.reason + (alt.navigateTo ? (' Suggested navigate_to: ' + alt.navigateTo + '.') : '') + ' Choose a different selector/strategy, inspect again, or stop.' } }) });
         if (replanned) {
           const st = sessionManager.get(tabId)?.currentTask?.agentState;
@@ -623,24 +384,7 @@ export async function runTask(tabId: number, instruction: string) {
           if (result?.success) { tk.agentState.currentAction = undefined; }
         }
       });
-      // basic plan step status tracking
-      sessionManager.updateTask(tabId, tk => {
-        if (!tk.agentState?.currentPlan) return;
-        const p = tk.agentState.currentPlan;
-        const mark = (pred: (d:string)=>boolean, status: 'running'|'completed'|'failed') => {
-          const step = p.steps.find(s => s.status !== 'completed' && pred(s.description.toLowerCase()));
-          if (step) { step.status = status; if (status==='completed') tk.agentState!.completedStepIds.push(step.id); if (status==='failed') tk.agentState!.failedStepIds.push(step.id); }
-        };
-        if (!result?.success) {
-          if (name === 'inspect_page') mark(d=>d.includes('inspect')||d.includes('read the current page'), 'failed');
-        } else {
-          if (name === 'inspect_page') mark(d=>d.includes('inspect')||d.includes('read the current page')||d.includes('extract relevant information'), 'completed');
-          if (name === 'save_finding') mark(d=>d.includes('save key findings')||d.includes('collect evidence'), 'completed');
-          if (name === 'navigate_to' || name === 'go_back') mark(d=>d.includes('navigate')||d.includes('backtrack'), 'completed');
-          if (['click_element','fill_field','type_text','select_option','set_checkbox','press_key','scroll_page','scroll_to_element'].includes(name)) mark(d=>d.includes('act step')||d.includes('interact')||d.includes('execute the requested action'), 'completed');
-        }
-        tk.plan = p.steps.map(s => ({ id: s.id, description: s.description, status: s.status === 'completed' ? 'done' : s.status === 'running' ? 'active' : s.status === 'failed' ? 'failed' : 'pending' }));
-      });
+      applyResultToPlan(tabId, name, result);
 
       if (!result?.success) {
         const code = result?.error?.code || 'UNKNOWN_ERROR';
@@ -665,7 +409,10 @@ export async function runTask(tabId: number, instruction: string) {
         }
       } else {
         if (name === 'inspect_page') recordDecision(tabId, 'CONTINUE', 'Page inspected.', String(evidence), 'Use snapshot to choose next step.');
-        else if (name === 'save_finding') recordDecision(tabId, 'SAVE_FINDING', 'Finding saved.', String(evidence), 'Continue collecting or synthesize if sufficient.');
+        else if (name === 'save_finding') {
+          recordDecision(tabId, 'SAVE_FINDING', 'Finding saved.', String(evidence), 'Continue collecting or synthesize if sufficient.');
+          sessionManager.updateTask(tabId, t => { if (t.agentState?.pendingVerification?.kind === 'evidence') t.agentState.pendingVerification = undefined; });
+        }
         else if (name === 'go_back') recordDecision(tabId, 'BACKTRACK', 'Went back to previous page.', String(evidence), 'Inspect page and try alternative path.');
         else if (name === 'navigate_to') recordDecision(tabId, 'REINSPECT', 'Navigation happened.', String(evidence), 'Inspect page before acting.');
         else recordDecision(tabId, 'CONTINUE', 'Action/tool succeeded.', String(evidence), 'Continue toward goal.');
@@ -679,7 +426,23 @@ export async function runTask(tabId: number, instruction: string) {
       if (result?.success && (name === 'click_element' || name === 'navigate_to' || name === 'go_back') && (result?.data?.navigated || navigatedSinceInspect || name === 'go_back')) {
         messages.push({ role: 'user', content: 'Navigation or major page change likely occurred. Inspect the page again before next action. Do not reuse stale refs.' });
       }
-      if (name === 'inspect_page') navigatedSinceInspect = false;
+      if (name === 'inspect_page') {
+        navigatedSinceInspect = false;
+        const pv = sessionManager.get(tabId)?.currentTask?.agentState?.pendingVerification;
+        if (pv && (pv.kind === 'opened_result' || pv.kind === 'post_navigation')) {
+          const snap = sessionManager.get(tabId)?.currentTask?.lastSnapshot;
+          const relevant = looksRelevantToRequest(instruction, String(snap?.title || ''), String(snap?.url || ''), String(snap?.mainText || ''));
+          sessionManager.updateTask(tabId, t => { if (t.agentState) t.agentState.pendingVerification = { kind:'evidence', reason: relevant ? 'Opened page inspected; capture evidence before completing.' : 'Opened page may be irrelevant; verify and backtrack if needed.', url: t.lastSnapshot?.url, at: Date.now() }; });
+          if (relevant) {
+            recordDecision(tabId, 'VERIFY', 'Page inspected after opening/navigation; appears relevant.', sessionManager.get(tabId)?.url || '', 'Read/extract and save_finding before done.');
+            messages.push({ role: 'user', content: 'VERIFICATION REQUIRED: Opened page appears relevant. Extract/read the key content and call save_finding (sourceUrl+evidenceText) before done.' });
+          } else {
+            recordDecision(tabId, 'BACKTRACK', 'Opened page may be irrelevant to request.', sessionManager.get(tabId)?.url || '', 'Go back or try a different result/source.');
+            const alt = suggestAlternativeSource(instruction, String(snap?.url || ''));
+            messages.push({ role: 'user', content: 'VERIFICATION: Opened page may not match the request. Do NOT claim success. Go back or navigate to a better source. ' + alt.reason + (alt.navigateTo ? (' Suggested navigate_to: ' + alt.navigateTo) : '') });
+          }
+        }
+      }
       if (!result?.success && result?.error?.code === 'FORM_CONSTRAINT_VIOLATION') {
         messages.push({ role: 'user', content: 'Action failed due to constraint: ' + result.error.message + '. Ask the user for a corrected value if needed.' });
       }
@@ -694,16 +457,23 @@ export async function runTask(tabId: number, instruction: string) {
         messages.push({ role: 'user', content: buildPostToolStateMessage(buildContextPack(stateNow, snapNow)) });
       }
       if ((intent.type === 'research' || intent.type === 'hybrid')) {
-        const fcount = stateNow?.findings?.length || 0;
-        const acts = sessionManager.get(tabId)?.currentTask?.actionsUsed || 0;
-        if (name === 'save_finding' && fcount >= 3) {
-          recordDecision(tabId, 'VERIFY', 'Multiple findings collected.', 'findings=' + fcount, 'Verify/synthesize if sufficient; otherwise collect one more authoritative source.');
-          messages.push({ role: 'user', content: 'You have collected multiple findings. If evidence is sufficient, synthesize and call done. If not, gather one more authoritative source or verify contradictions.' });
-        } else if (fcount === 0 && acts >= 6) {
-          recordDecision(tabId, 'TRY_ALTERNATIVE', 'No findings saved after several actions.', 'actions=' + acts, 'Change strategy: navigate to a better source or extract/save evidence.');
-          const alt = suggestAlternativeSource(instruction, sessionManager.get(tabId)?.url || stateNow?.visitedPages?.slice(-1)[0]?.url || '');
-          messages.push({ role: 'user', content: 'No findings saved yet. ' + alt.reason + (alt.navigateTo ? (' Suggested navigate_to: ' + alt.navigateTo + '.') : '') + ' If relevant results are visible, extract/read them and call save_finding with sourceUrl+evidenceText.' });
-        }
+        const currentUrl = String(sessionManager.get(tabId)?.url || stateNow?.visitedPages?.slice(-1)[0]?.url || '');
+        const rm = await maybeAutoAdvanceResearch({
+          tabId,
+          instruction,
+          saveFinding: name === 'save_finding',
+          findingsCount: stateNow?.findings?.length || 0,
+          actionsUsed: sessionManager.get(tabId)?.currentTask?.actionsUsed || 0,
+          currentUrl,
+          recoveryHistory: stateNow?.recoveryHistory || [],
+          recordDecision: (d, r, o, n) => recordDecision(tabId, d, r, o, n),
+          recordRecovery: (i, r, c) => recordRecovery(tabId, i, r, c),
+          navigate: (url) => execTool(tabId, 'navigate_to', { url }, intent),
+          markStale: () => sessionManager.updateTask(tabId, t => { t.lastSnapshot = undefined; if (t.agentState) t.agentState.lastObservation = (t.agentState.lastObservation || '') + ' [stale snapshot]'; }),
+          resetProgress: () => sessionManager.updateTask(tabId, tk => { tk.noProgressCycles = 0; }),
+        });
+        if (rm.navigated) navigatedSinceInspect = true;
+        for (const m of rm.messages) messages.push({ role: 'user', content: m });
       }
 
       if (messages.length > 40) {
@@ -719,11 +489,7 @@ export async function runTask(tabId: number, instruction: string) {
   recordDecision(tabId, 'REJECT', 'Planning turn budget reached.', 'turn limit reached', 'Synthesize partial findings or report limitation.');
   if ((intent.type === 'research' || intent.type === 'hybrid') && st && (st.findings.length > 0 || st.visitedPages.length > 0)) {
     try {
-      let synthesized = await synthesizeResearchAnswer(settings, instruction, st.findings || [], sessionManager.get(tabId)?.currentTask?.lastSnapshot?.mainText || '');
-      if (st.findings?.length && !/Sources?:/i.test(synthesized)) {
-        synthesized += '\n\nSources:\n' + st.findings.slice(0,8).map(f => '- ' + f.source.pageTitle + ' (' + f.source.url + ')').join('\n');
-      }
-      if (!/Unknowns|Limitations/i.test(synthesized)) synthesized += '\n\nUnknowns/limitations: Stopped due to turn/time budget before full verification.';
+      const synthesized = await finalizePartialResearch(settings, instruction, st.findings || [], sessionManager.get(tabId)?.currentTask?.lastSnapshot?.mainText || '');
       sessionManager.updateTask(tabId, tk => { tk.status = 'completed'; tk.summary = synthesized; if (tk.agentState) tk.agentState.lastObservation = 'Partial synthesis returned after budget limit.'; });
       push(tabId, 'assistant', synthesized || 'Research ended before full completion. Partial findings were collected.');
       sessionManager.setAbort(tabId, undefined);
