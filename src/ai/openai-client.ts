@@ -12,6 +12,19 @@ function makeClient(p: ProviderSettings) {
   });
 }
 
+function hostOf(baseURL: string): string {
+  try { return new URL(baseURL.trim()).hostname.toLowerCase(); } catch { return ''; }
+}
+
+// NVIDIA NIM (integrate.api.nvidia.com) models declare temperature with
+// exclusiveMinimum: 0 and maximum: 1. Sending 0 (or >1) returns HTTP 400.
+// Clamp into a safe, valid range so requests don't fail on parameter validation.
+function effectiveTemperature(baseURL: string, temperature: number): number {
+  const t = Number.isFinite(temperature) ? temperature : 0.2;
+  if (hostOf(baseURL).endsWith('nvidia.com')) return Math.min(1, Math.max(0.01, t));
+  return Math.min(2, Math.max(0, t));
+}
+
 export async function testProvider(p: ProviderSettings): Promise<ProviderTestResult> {
   const result: ProviderTestResult = {
     ok: false, baseURL: false, apiKey: false, model: false, chat: false, toolCalling: false, structuredOutput: false,
@@ -25,16 +38,17 @@ export async function testProvider(p: ProviderSettings): Promise<ProviderTestRes
   const client = makeClient(p);
   // 1) basic chat
   try {
-    const r = await client.chat.completions.create({
+    await client.chat.completions.create({
       model: p.model,
       messages: [{ role: 'user', content: 'Reply with the word ok.' }],
-      max_tokens: 5,
-      temperature: 0,
+      max_tokens: 64,
+      temperature: effectiveTemperature(p.baseURL, 0),
     });
-    const text = r.choices?.[0]?.message?.content?.toLowerCase() || '';
     result.apiKey = true;
     result.model = true;
-    result.chat = text.includes('ok') || text.length > 0;
+    // A 200 response means the endpoint accepts chat completions. Reasoning models
+    // may spend the budget on hidden tokens and return empty content, so don't fail on that.
+    result.chat = true;
   } catch (e: any) {
     return mapProviderError(e, result);
   }
@@ -46,8 +60,8 @@ export async function testProvider(p: ProviderSettings): Promise<ProviderTestRes
       messages: [{ role: 'user', content: 'Call the ping tool with value "pong".' }],
       tools: [{ type: 'function', function: { name: 'ping', description: 'Ping', parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] } } }],
       tool_choice: { type: 'function', function: { name: 'ping' } },
-      max_tokens: 50,
-      temperature: 0,
+      max_tokens: 256,
+      temperature: effectiveTemperature(p.baseURL, 0),
     });
     const tc = r.choices?.[0]?.message?.tool_calls?.[0];
     // openai SDK shapes tool_calls as array; some compat providers differ
@@ -70,6 +84,7 @@ export async function testProvider(p: ProviderSettings): Promise<ProviderTestRes
 export function mapProviderError(e: any, base: ProviderTestResult): ProviderTestResult {
   const status = e?.status || e?.response?.status;
   const msg = safeErr(e);
+  if (status === 400) return { ...base, baseURL: true, message: `Bad request (400). The provider rejected the request parameters. For NVIDIA NIM endpoints temperature must be > 0 and <= 1. ${msg}`, details: msg };
   if (status === 401 || status === 403) return { ...base, baseURL: true, message: `Authentication failed (${status}). Check your API key.` , details: msg };
   if (status === 404) return { ...base, baseURL: true, apiKey: true, message: `Model or endpoint not found (404). Check Base URL and the exact model name.`, details: msg };
   if (status === 429) return { ...base, baseURL: true, apiKey: true, model: true, message: `Rate limited or quota exceeded (429). Try again later or check your plan.`, details: msg };
@@ -101,7 +116,7 @@ export async function completeWithTools(args: {
     messages: args.messages as any,
     tools: args.tools.map(t => ({ type: 'function' as const, function: { name: t.name, description: t.description, parameters: t.parameters } })),
     tool_choice: 'auto',
-    temperature: args.provider.temperature,
+    temperature: effectiveTemperature(args.provider.baseURL, args.provider.temperature),
     max_tokens: args.maxTokens ?? args.provider.maxOutputTokens,
   }, { signal: args.signal });
   const choice = r.choices?.[0];
@@ -124,7 +139,7 @@ export async function completeText(args: {
   const r = await client.chat.completions.create({
     model: args.provider.model,
     messages: args.messages as any,
-    temperature: args.provider.temperature,
+    temperature: effectiveTemperature(args.provider.baseURL, args.provider.temperature),
     max_tokens: args.maxTokens ?? args.provider.maxOutputTokens,
   }, { signal: args.signal });
   const text = r.choices?.[0]?.message?.content || '';
